@@ -1,0 +1,10 @@
+﻿// RDP Brute-Force Detection (Windows Security Event ID 4625)
+// Detects multiple failed RDP logon attempts from the same source IP
+SecurityEvent
+| where TimeGenerated > ago(1h)
+| where EventID == 4625
+| where LogonType == 10
+| where isnotempty(IpAddress) and IpAddress !in ("127.0.0.1", "::1", "-")
+| summarize FailedAttempts = count(), TargetAccounts = make_set(Account), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated) by IpAddress, Computer
+| where FailedAttempts >= 5
+| order by FailedAttempts desc

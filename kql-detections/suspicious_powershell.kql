@@ -1,0 +1,9 @@
+﻿// Suspicious / Encoded PowerShell Execution (Event ID 4688)
+// Detects PowerShell launched with common obfuscation or download flags
+SecurityEvent
+| where TimeGenerated > ago(1h)
+| where EventID == 4688
+| where Process has_any ("powershell.exe", "pwsh.exe")
+| where CommandLine has_any ("-enc", "-encodedcommand", "-w hidden", "downloadstring", "invoke-expression", "iex", "bypass")
+| project TimeGenerated, Computer, Account, Process, CommandLine
+| order by TimeGenerated desc
