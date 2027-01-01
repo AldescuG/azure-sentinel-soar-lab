@@ -18,14 +18,28 @@ WORKSPACE_NAME = os.getenv("SENTINEL_WORKSPACE_NAME")
 NSG_NAME = os.getenv("AZURE_NSG_NAME")
 ABUSEIPDB_KEY = os.getenv("ABUSEIPDB_API_KEY")
 AUTO_BLOCK = os.getenv("AUTO_BLOCK_ENABLED", "false").lower() == "true"
+BLOCK_THRESHOLD = 50
+ALLOWLIST = [
+    ipaddress.ip_network(x.strip(), strict=False)
+    for x in os.getenv("SOAR_ALLOWLIST", "").split(",")
+    if x.strip()
+]
 
 
 def is_public_ip(ip_str: str) -> bool:
     try:
-        ip_obj = ipaddress.ip_address(ip_str)
-        return not (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved)
+        return ipaddress.ip_address(ip_str).is_global
     except ValueError:
         return False
+
+
+def should_block(ip_str: str, score: int) -> bool:
+    """Block only public, non-allowlisted IPs with a high abuse score."""
+    if not is_public_ip(ip_str):
+        return False
+    if any(ipaddress.ip_address(ip_str) in net for net in ALLOWLIST):
+        return False
+    return score >= BLOCK_THRESHOLD
 
 
 def check_abuseipdb(ip_address: str) -> dict:
@@ -56,10 +70,18 @@ def block_ip_in_nsg(network_client: NetworkManagementClient, ip_address: str, in
         return f"[DRY-RUN] NSG block skipped for {ip_address} (AUTO_BLOCK_ENABLED=false)."
 
     nsg = network_client.network_security_groups.get(RESOURCE_GROUP, NSG_NAME)
-    existing_soar = [r.priority for r in (nsg.security_rules or []) if 100 <= r.priority < 300]
-    next_priority = max(existing_soar, default=199) + 1
-
     rule_name = f"SOAR-Block-{ip_address.replace('.', '-')}-Inc{incident_number}"
+
+    # Deny rules use 100-199 so they are evaluated before allow rules (200 and up).
+    rules = nsg.security_rules or []
+    used = {r.priority for r in rules if r.direction == "Inbound"}
+    old = next((r for r in rules if r.name == rule_name), None)
+    next_priority = old.priority if old else next(
+        (p for p in range(100, 200) if p not in used), None
+    )
+    if next_priority is None:
+        return f"[FAILED] No free SOAR priority between 100 and 199; {ip_address} not blocked."
+
     rule_params = SecurityRule(
         protocol="*",
         source_port_range="*",
@@ -128,7 +150,7 @@ def run_soar_pipeline():
                     f"(Reports: {intel['reports']}, Country: {intel['country']}, ISP: {intel['isp']})"
                 )
 
-                if intel["score"] >= 50 or "Brute-Force" in inc.title:
+                if should_block(ip, intel["score"]):
                     action_msg = block_ip_in_nsg(network_client, ip, inc_num)
                     print(f"    -> Containment: {action_msg}")
                     report_lines.append(f"  - **Containment Action:** {action_msg}")
